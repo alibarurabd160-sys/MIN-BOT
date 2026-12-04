@@ -10,6 +10,18 @@ import re
 import html
 import pyotp
 from collections import Counter 
+import requests
+import time
+import base64
+import json
+import os
+import uuid
+import threading
+import random
+import re
+import html
+import pyotp
+from collections import Counter 
 from concurrent.futures import ThreadPoolExecutor
 from bs4 import BeautifulSoup
 from datetime import datetime 
@@ -2066,6 +2078,12 @@ def panel_monitor_thread():
                         num = item["number"]
                         otp = item["otp"]
                         msg_text = item["message"]
+                        if p.get("type") == OTP_PANEL:
+                            _rg = p.get("ranges") or []
+                            if _rg and not any(re.sub(r"\D", "", str(num)).startswith(r) for r in _rg):
+                                continue
+                        # API clients (/api/v1/getnum on bot stock) get the code from this panel too
+                        api_register_otp(num, otp, msg_text, item)
                         if claim_processed_otp(num, otp):
                                  
                             char, iso = get_flag_and_code(num)
@@ -2122,7 +2140,10 @@ def panel_monitor_thread():
                                 inbox_kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "5353022963132174959", "copy_text": {"text": otp}, "style": "success"}]]
                                 
                                 # রিওয়ার্ড যোগ করার লজিক
+                                _cn = re.sub(r"\D", "", str(num))
                                 reward = float(bot_settings.get("otp_reward", 0.0))
+                                if p.get("type") == OTP_PANEL:
+                                    reward = float(assigned_number_rates.get("+" + _cn, assigned_number_rates.get(_cn, reward)))
                                 if reward > 0:
                                     update_balance(owner_id, reward)
                                     inbox_kb.append([{"text": f"Added {reward} tk", "icon_custom_emoji_id": "5420396762189831222", "callback_data": "ignore", "style": "primary"}])
@@ -2543,6 +2564,23 @@ def w_methods_keyboard():
     kb.append([{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "TGZ_control", "style": "primary"}])
     return {"inline_keyboard": kb}
 
+OTP_PANEL = "OTP Panel"
+
+def _ptype_key(p_type):
+    return {"API Panel": "api", "Auto Captcha Panel": "cpt", OTP_PANEL: "otp"}.get(p_type, "api")
+
+def _otp_extra(p):
+    """Extra info lines shown on the config screen of an OTP Panel."""
+    if p.get("type") != OTP_PANEL:
+        return ""
+    rngs = p.get("ranges") or []
+    stock = sum(len(b["numbers"]) for b in number_batches.values())
+    return (f"\n<b>Ranges:</b> <code>{html.escape(', '.join(rngs)) if rngs else 'ALL (no filter)'}</code>"
+            f"\n<b>Bot stock (txt):</b> {stock} numbers")
+
+def _norm_ranges(text):
+    return [r for r in dict.fromkeys(re.sub(r"\D", "", t) for t in re.split(r"[\s,;]+", text or "")) if r]
+
 def typed_panels_list_keyboard(p_type):
     kb = []
     for idx, p in enumerate(bot_settings["panels"]):
@@ -2554,9 +2592,9 @@ def typed_panels_list_keyboard(p_type):
             {"text": action_text, "icon_custom_emoji_id": action_icon, "callback_data": f"tog_pnl_{idx}", "style": "danger" if p['status'] == 'ON' else "success"},
             {"text": f"{p['name']}", "icon_custom_emoji_id": icon_id, "callback_data": f"conf_pnl_{idx}", "style": "primary"}
         ])
-    add_cb = "add_api_panel" if p_type == "API Panel" else "add_cpt_panel"
+    add_cb = {"API Panel": "add_api_panel", OTP_PANEL: "add_otp_panel"}.get(p_type, "add_cpt_panel")
     kb.append([{"text": "Add New Provider", "icon_custom_emoji_id": "5420323438508155202", "callback_data": add_cb, "style": "success"}])
-    kb.append([{"text": "Delete Provider", "icon_custom_emoji_id": "5336944168944047463", "callback_data": f"list_del_{'api' if p_type=='API Panel' else 'cpt'}", "style": "danger"}])
+    kb.append([{"text": "Delete Provider", "icon_custom_emoji_id": "5336944168944047463", "callback_data": f"list_del_{_ptype_key(p_type)}", "style": "danger"}])
     kb.append([{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "manage_panels", "style": "primary"}])
     return {"inline_keyboard": kb}
 
@@ -2575,9 +2613,11 @@ def panel_config_keyboard(idx):
         kb.append([{"text": "🌐 Full API (URL+Token)", "icon_custom_emoji_id": "5420517437885943844", "callback_data": f"set_p_fapi_{idx}", "style": "primary"}])
         kb.append([{"text": f"Set Records Count: {rec_count_text}", "icon_custom_emoji_id": "5192739271886282680", "callback_data": f"set_p_rec_{idx}", "style": "primary"}])
         
+    if p.get("type") == OTP_PANEL:
+        kb.append([{"text": "📍 Set Ranges (bot stock prefixes)", "callback_data": f"set_p_rng_{idx}", "style": "primary"}])
     kb.append([{"text": "Test Connection", "icon_custom_emoji_id": "5352694861990501856", "callback_data": f"test_p_conn_{idx}", "style": "success"}])
         
-    back_data = "manage_api_panels" if p.get("type", "API Panel") == "API Panel" else "manage_cpt_panels"
+    back_data = f"manage_{_ptype_key(p.get('type', 'API Panel'))}_panels"
     kb.append([{"text": "Back to Providers", "icon_custom_emoji_id": "5267490665117275176", "callback_data": back_data, "style": "danger"}])
     return {"inline_keyboard": kb}
 
@@ -3470,14 +3510,27 @@ def handle_message(msg):
                 edit_message(chat_id, msg_id, render_body_text("1️⃣ <b>Login URL</b>\n➡️ Panel এর Login Link দিন:"), reply_markup=get_cancel_kb())
                 return
             else:
-                bot_settings["panels"].append({
-                    "name": p_name, "type": "API Panel", "status": "OFF", "api_url": "", "token": "", "records": 0
-                })
+                is_otp = (t_key == "otp")
+                new_p = {"name": p_name, "type": OTP_PANEL if is_otp else "API Panel", "status": "OFF", "api_url": "", "token": "", "records": 0}
+                if is_otp: new_p["ranges"] = []
+                bot_settings["panels"].append(new_p)
                 save_db()
-                handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "manage_api_panels", "id": "internal"})
+                handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "manage_otp_panels" if is_otp else "manage_api_panels", "id": "internal"})
                 if chat_id in user_states: del user_states[chat_id]
                 if chat_id in temp_data: del temp_data[chat_id]
                 return
+
+        elif state == "wait_for_p_rng" and text:
+            idx = temp_data[chat_id]["p_idx"]
+            bot_settings["panels"][idx]["ranges"] = [] if text.strip() == "-" else _norm_ranges(text)
+            save_db()
+            delete_message(chat_id, msg["message_id"])
+            p = bot_settings["panels"][idx]
+            ui_text = f"⚙️ <b>Configure {p['name']}</b>\n\n<b>Type:</b> {p['type']}\n<b>Status:</b> {'🟢 Monitoring' if p['status'] == 'ON' else '🔴 Stopped'}\n<b>API URL:</b> <code>{p.get('api_url', 'None')}</code>\n<b>Token:</b> <code>{p.get('token', 'None')}</code>" + _otp_extra(p)
+            edit_message(chat_id, temp_data[chat_id]["msg_id"], render_body_text(ui_text), reply_markup=panel_config_keyboard(idx))
+            del user_states[chat_id]
+            del temp_data[chat_id]
+            return
 
         elif state == "wait_for_p_api" and text:
             idx = temp_data[chat_id]["p_idx"]
@@ -5014,19 +5067,21 @@ def handle_callback(call):
     elif data == "manage_panels":
         api_count = len([p for p in bot_settings["panels"] if p.get("type") == "API Panel"])
         cpt_count = len([p for p in bot_settings["panels"] if p.get("type", "API Panel") == "Auto Captcha Panel"])
+        otp_count = len([p for p in bot_settings["panels"] if p.get("type") == OTP_PANEL])
         text = f"{PEM['gear']} <b>Panel Management</b>\n\nSelect which type of panel system you want to manage:"
         kb = {"inline_keyboard": [
             [{"text": f"Manage API Panels ({api_count})", "icon_custom_emoji_id": "5336972142066047577", "callback_data": "manage_api_panels", "style": "primary"}],
             [{"text": f"Manage Auto Captcha Panels ({cpt_count})", "icon_custom_emoji_id": "5353022963132174959", "callback_data": "manage_cpt_panels", "style": "success"}],
+            [{"text": f"📲 OTP Panels ({otp_count})", "callback_data": "manage_otp_panels", "style": "success"}],
             [{"text": f"📄 Doc API Panels ({len(bot_settings.get('doc_providers', {}))})", "callback_data": "dp_list", "style": "primary"}],
             [{"text": "Back to System", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "system_settings", "style": "danger"}]
         ]}
         edit_message(chat_id, msg_id, render_body_text(text), reply_markup=kb)
 
-    elif data in ["manage_api_panels", "manage_cpt_panels"]:
-        p_type = "API Panel" if data == "manage_api_panels" else "Auto Captcha Panel"
+    elif data in ["manage_api_panels", "manage_cpt_panels", "manage_otp_panels"]:
+        p_type = {"manage_api_panels": "API Panel", "manage_otp_panels": OTP_PANEL}.get(data, "Auto Captcha Panel")
         p_list = [p for p in bot_settings["panels"] if p.get("type", "API Panel") == p_type]
-        icon = f"{PEM['world']} API" if p_type == 'API Panel' else f"{PEM['lock']} Auto Captcha"
+        icon = {"API Panel": f"{PEM['world']} API", OTP_PANEL: "📲 OTP"}.get(p_type, f"{PEM['lock']} Auto Captcha")
         
         text = f"{icon} <b>{p_type}s Management</b>\n\n👀 <b>Active Monitors:</b> {len(p_list)}\n\n🟢 <b>Available Providers:</b>\n"
         for p in p_list:
@@ -5039,22 +5094,22 @@ def handle_callback(call):
             text += f"• {p['name']}: {PEM['ok'] if p['status']=='ON' else PEM['no']} {status} | {conf}\n"
         edit_message(chat_id, msg_id, render_body_text(text), reply_markup=typed_panels_list_keyboard(p_type))
 
-    elif data in ["add_api_panel", "add_cpt_panel"]:
+    elif data in ["add_api_panel", "add_cpt_panel", "add_otp_panel"]:
         user_states[chat_id] = "wait_for_panel_name"
-        p_type = "api" if data == "add_api_panel" else "logc"
+        p_type = {"add_api_panel": "api", "add_otp_panel": "otp"}.get(data, "logc")
         temp_data[chat_id] = {"msg_id": msg_id, "add_type": p_type}
-        edit_message(chat_id, msg_id, render_body_text("📝 Please send the name of the New Provider:"), reply_markup={"inline_keyboard": [[{"text": "Cancel", "icon_custom_emoji_id": "5267490665117275176", "callback_data": f"manage_{'api' if p_type=='api' else 'cpt'}_panels", "style": "danger"}]]})
+        edit_message(chat_id, msg_id, render_body_text("📝 Please send the name of the New Provider:"), reply_markup={"inline_keyboard": [[{"text": "Cancel", "icon_custom_emoji_id": "5267490665117275176", "callback_data": f"manage_{'cpt' if p_type=='logc' else p_type}_panels", "style": "danger"}]]})
 
     elif data.startswith("add_ptype_"):
         pass
 
-    elif data in ["list_del_api", "list_del_cpt"]:
-        p_type = "API Panel" if data == "list_del_api" else "Auto Captcha Panel"
+    elif data in ["list_del_api", "list_del_cpt", "list_del_otp"]:
+        p_type = {"list_del_api": "API Panel", "list_del_otp": OTP_PANEL}.get(data, "Auto Captcha Panel")
         kb = []
         for idx, p in enumerate(bot_settings["panels"]):
             if p.get("type", "API Panel") == p_type:
                 kb.append([{"text": f"Delete {p['name']}", "icon_custom_emoji_id": "5420130255174145507", "callback_data": f"do_del_pnl_{idx}", "style": "danger"}])
-        kb.append([{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": f"manage_{'api' if p_type=='API Panel' else 'cpt'}_panels", "style": "primary"}])
+        kb.append([{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": f"manage_{_ptype_key(p_type)}_panels", "style": "primary"}])
         edit_message(chat_id, msg_id, render_body_text(f"{PEM['trash']} <b>Select a Provider to Delete:</b>"), reply_markup={"inline_keyboard": kb})
 
     elif data.startswith("do_del_pnl_"):
@@ -5064,7 +5119,7 @@ def handle_callback(call):
             del bot_settings["panels"][idx]
             save_db()
             answer_callback(call["id"], "✅ Provider Deleted!", show_alert=True)
-            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"manage_{'api' if p_type=='API Panel' else 'cpt'}_panels", "id": "internal"})
+            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"manage_{_ptype_key(p_type)}_panels", "id": "internal"})
 
     elif data.startswith("tog_pnl_"):
         idx = int(data.split("_")[2])
@@ -5077,7 +5132,7 @@ def handle_callback(call):
             if p["type"] == "Auto Captcha Panel":
                 text = f"⚙️ <b>Configure {p['name']}</b>\n\n<b>Type:</b> {p['type']}\n<b>Status:</b> {'🟢 Monitoring' if p['status'] == 'ON' else '🔴 Stopped'}\n<b>Login Status:</b> {p.get('login_status', 'Unknown')}\n<b>Login URL:</b> <code>{p.get('login_url', 'None')}</code>\n<b>User:</b> <code>{p.get('username', 'None')}</code>"
             else:
-                text = f"⚙️ <b>Configure {p['name']}</b>\n\n<b>Type:</b> {p['type']}\n<b>Status:</b> {'🟢 Monitoring' if p['status'] == 'ON' else '🔴 Stopped'}\n<b>API URL:</b> <code>{p.get('api_url', 'None')}</code>\n<b>Token:</b> <code>{p.get('token', 'None')}</code>"
+                text = f"⚙️ <b>Configure {p['name']}</b>\n\n<b>Type:</b> {p['type']}\n<b>Status:</b> {'🟢 Monitoring' if p['status'] == 'ON' else '🔴 Stopped'}\n<b>API URL:</b> <code>{p.get('api_url', 'None')}</code>\n<b>Token:</b> <code>{p.get('token', 'None')}</code>" + _otp_extra(p)
             edit_message(chat_id, msg_id, render_body_text(text), reply_markup=panel_config_keyboard(idx))
 
     elif data.startswith("conf_pnl_"):
@@ -5087,7 +5142,7 @@ def handle_callback(call):
             if p["type"] == "Auto Captcha Panel":
                 text = f"⚙️ <b>Configure {p['name']}</b>\n\n<b>Type:</b> {p['type']}\n<b>Status:</b> {'🟢 Monitoring' if p['status'] == 'ON' else '🔴 Stopped'}\n<b>Login Status:</b> {p.get('login_status', 'Unknown')}\n<b>Login URL:</b> <code>{p.get('login_url', 'None')}</code>\n<b>User:</b> <code>{p.get('username', 'None')}</code>\n<b>Num Col:</b> {p.get('num_col_name')} (Idx: {p.get('num_col_idx')})\n<b>Msg Col:</b> {p.get('msg_col_name')} (Idx: {p.get('msg_col_idx')})"
             else:
-                text = f"⚙️ <b>Configure {p['name']}</b>\n\n<b>Type:</b> {p['type']}\n<b>Status:</b> {'🟢 Monitoring' if p['status'] == 'ON' else '🔴 Stopped'}\n<b>API URL:</b> <code>{p.get('api_url', 'None')}</code>\n<b>Token:</b> <code>{p.get('token', 'None')}</code>\n<b>Full API URL:</b> <code>{p.get('full_api_url', 'None')}</code>"
+                text = f"⚙️ <b>Configure {p['name']}</b>\n\n<b>Type:</b> {p['type']}\n<b>Status:</b> {'🟢 Monitoring' if p['status'] == 'ON' else '🔴 Stopped'}\n<b>API URL:</b> <code>{p.get('api_url', 'None')}</code>\n<b>Token:</b> <code>{p.get('token', 'None')}</code>\n<b>Full API URL:</b> <code>{p.get('full_api_url', 'None')}</code>" + _otp_extra(p)
             edit_message(chat_id, msg_id, render_body_text(text), reply_markup=panel_config_keyboard(idx))
 
     elif data.startswith("set_p_api_"):
@@ -5107,6 +5162,12 @@ def handle_callback(call):
         user_states[chat_id] = "wait_for_p_fapi"
         temp_data[chat_id] = {"msg_id": msg_id, "p_idx": idx}
         edit_message(chat_id, msg_id, render_body_text("📝 Send the FULL API URL (Example: http://api.com/get?key=YOUR_TOKEN&start=0):"), reply_markup={"inline_keyboard": [[{"text": "Cancel", "icon_custom_emoji_id": "5267490665117275176", "callback_data": f"conf_pnl_{idx}", "style": "danger"}]]})
+
+    elif data.startswith("set_p_rng_"):
+        idx = int(data.split("_")[3])
+        user_states[chat_id] = "wait_for_p_rng"
+        temp_data[chat_id] = {"msg_id": msg_id, "p_idx": idx}
+        edit_message(chat_id, msg_id, render_body_text("📍 Send the range prefixes this OTP Panel serves (bot stock).\nExample: <code>88017 88018 88019</code>\nSend <code>-</code> to clear (accept all numbers):"), reply_markup={"inline_keyboard": [[{"text": "Cancel", "icon_custom_emoji_id": "5267490665117275176", "callback_data": f"conf_pnl_{idx}", "style": "danger"}]]})
 
     elif data.startswith("set_p_rec_"):
         idx = int(data.split("_")[3])
@@ -6222,6 +6283,9 @@ def _api_rate_for(rid, client):
     ov = bot_settings.get("api_range_cfg", {}).get(rid, {}).get("rate")
     if ov is not None:
         return float(ov)
+    _sm = _stock_matches(rid)
+    if _sm:
+        return float(_sm[0][1].get("rate", bot_settings.get("otp_reward", 0.0)))
     for provider in ("stex", "voltx"):
         for srv, cmap in bot_settings.get(f"{provider}_services", {}).items():
             for cnt, ranges in cmap.items():
@@ -6232,6 +6296,39 @@ def _api_rate_for(rid, client):
     if client.get("rate") is not None:
         return float(client["rate"])
     return float(bot_settings.get("otp_reward", 0.0))
+
+
+def _stock_matches(rid):
+    """Bot-stock (txt upload) numbers whose digits start with the range prefix."""
+    out = []
+    for b_id, b in number_batches.items():
+        for n_obj in b.get("numbers", []):
+            if re.sub(r"\D", "", n_obj["num"]).startswith(rid):
+                out.append((b_id, b, n_obj))
+    return out
+
+def _stock_panel_active():
+    return any(p.get("status") == "ON" and p.get("type") in (OTP_PANEL, "API Panel") for p in bot_settings.get("panels", []))
+
+def _api_take_stock_number(rid, key):
+    """Take one number from the bot's own txt stock for an API client. The code later arrives
+    through an ON OTP/API panel (panel_monitor_thread -> api_register_otp)."""
+    global total_assigned_stats
+    if not _stock_panel_active():
+        return None
+    tag = f"api:{key}"
+    cand = [(b_id, b, n) for b_id, b, n in _stock_matches(rid) if tag not in n.get("used_by", [])]
+    if not cand:
+        return None
+    b_id, b, n_obj = random.choice(cand)
+    n_obj["shares"] = n_obj.get("shares", 0) + 1
+    n_obj.setdefault("used_by", []).append(tag)
+    total_assigned_stats += 1
+    if n_obj["shares"] >= bot_settings.get("num_share", 1):
+        b["numbers"] = [x for x in b["numbers"] if x is not n_obj]
+        used_numbers_list.append(n_obj["num"])
+    save_db()
+    return re.sub(r"\D", "", n_obj["num"]), b
 
 def _api_purge_expired():
     now = time.time()
@@ -6386,6 +6483,21 @@ def api_getnum():
     forced = bot_settings.get("api_range_cfg", {}).get(rid, {}).get("panel")
     if forced and not any(_panel_id(e) == forced for pv in ("stex", "voltx") for e in bot_settings.get(f"{pv}_keys", [])):
         forced = None
+    # 1) bot's own txt stock first (ranges added from the bot), unless a Stex/Voltx panel is forced
+    if not forced:
+        taken = _api_take_stock_number(rid, key)
+        if taken:
+            no_plus, batch = taken
+            rate = _api_rate_for(rid, client)
+            with _api_cond:
+                api_number_owner[no_plus] = {"key": key, "time": time.time(), "callback": callback,
+                                             "rate": rate, "range": rid, "seen": set()}
+                api_latest_otp.pop(no_plus, None)
+            _api_notify_number(client.get("tg_id"), no_plus, rid, rate)
+            return _api_json(200, "ok", {
+                "full_number": f"+{no_plus}", "national_number": no_plus, "no_plus_number": no_plus,
+                "country": batch.get("country", ""), "operator": "", "rate": rate}, "number allocated")
+    # 2) upstream panels
     for provider, default_base in (("stex", STEX_BASE_URL), ("voltx", VOLTX_BASE_URL)):
         for entry in list(bot_settings.get(f"{provider}_keys", [])):
             if forced and _panel_id(entry) != forced:
@@ -7441,6 +7553,13 @@ def _apm_ranges():
                     out.setdefault(r, {"rid": r, "service": srv, "country": cnt, "svc_rate": rt})
     for r, c in _rng_store().items():
         out.setdefault(r, {"rid": r, "service": c.get("service", ""), "country": c.get("country", ""), "svc_rate": None})
+    for p in bot_settings.get("panels", []):
+        if p.get("type") != OTP_PANEL:
+            continue
+        for r in p.get("ranges", []):
+            m = _stock_matches(r)
+            if m:
+                out.setdefault(r, {"rid": r, "service": m[0][1].get("service", ""), "country": m[0][1].get("country", ""), "svc_rate": m[0][1].get("rate")})
     return out
 
 def _apm_rate_of(r):
