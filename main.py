@@ -2049,6 +2049,7 @@ def panel_monitor_thread():
                                 urls_to_try.append(url)
                             else:
                                 sep = '&' if '?' in url else '?'
+                                if token: urls_to_try.append(url)   # plain URL + Bearer header first
                                 urls_to_try.append(f"{url}{sep}token={token}")
                                 urls_to_try.append(f"{url}{sep}key={token}&start=0")
                                 urls_to_try.append(f"{url}{sep}key={token}")
@@ -2056,6 +2057,7 @@ def panel_monitor_thread():
                         parsed_data = []
                         # 🌟 Browser Bypass (403 Forbidden Fix)
                         headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'}
+                        if token: headers['Authorization'] = f'Bearer {token}'   # Bearer-token panels (e.g. gts-sms)
                         for try_url in urls_to_try:
                             try:
                                 res = requests.get(try_url, headers=headers, timeout=10)
@@ -5224,6 +5226,7 @@ def handle_callback(call):
                         urls_to_try.append(url)
                     else:
                         sep = '&' if '?' in url else '?'
+                        if token: urls_to_try.append(url)   # plain URL + Bearer header first
                         urls_to_try.append(f"{url}{sep}token={token}")
                         urls_to_try.append(f"{url}{sep}key={token}&start=0")
                         urls_to_try.append(f"{url}{sep}key={token}")
@@ -5231,6 +5234,7 @@ def handle_callback(call):
                 parsed = []
                 raw_text = ""
                 headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'}
+                if token: headers['Authorization'] = f'Bearer {token}'   # Bearer-token panels (e.g. gts-sms)
                 for try_url in urls_to_try:
                     try:
                         res = requests.get(try_url, headers=headers, timeout=10)
