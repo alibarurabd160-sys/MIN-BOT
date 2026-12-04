@@ -790,6 +790,8 @@ bot_settings = {
     "voltx_service_rates": {},
     "zebrasms_service_rates": {},
     "yesms_service_rates": {},
+    "doc_providers": {},
+    "api_range_cfg": {},
     "premium_flags": {
         "1": {"char": "🇺🇸", "iso": "US", "name": "United States", "id": "5913463998522592692"},
         "880": {"char": "🇧🇩", "iso": "BD", "name": "Bangladesh", "id": "5911365056594973179"},
@@ -867,7 +869,7 @@ FS_KEYS = [
     "min_withdraw", "otp_reward", "refer_reward", "cooldown", 
     "num_req", "num_share", "support_link", "w_methods", "w_group", "stex_keys", "voltx_keys", "stex_services", "voltx_services",
     "fj_on", "fj_channels", "zebrasms_keys", "zebrasms_services", "yesms_keys", "yesms_services",
-    "stex_service_rates", "voltx_service_rates", "zebrasms_service_rates", "yesms_service_rates", "tool_api_keys", "api_self_service", "api_public_url", "db_supabase_url", "db_supabase_key",
+    "stex_service_rates", "voltx_service_rates", "zebrasms_service_rates", "yesms_service_rates", "tool_api_keys", "doc_providers", "api_range_cfg", "api_self_service", "api_public_url", "db_supabase_url", "db_supabase_key",
     # 🌟 FIX: these were missing before, so every admin edit to premium flags/app icons and
     # custom menu text (start/get_number/refer/withdrawal/support) was silently lost on
     # every restart/redeploy - they are written to the local data file.
@@ -903,6 +905,9 @@ def resolve_api_entry(entry, default_base):
 def api_entry_label(entry):
     """Short, non-sensitive label for the admin delete-list buttons."""
     base, key = resolve_api_entry(entry, "")
+    m = re.search(r"/adapter/([0-9a-f]+)$", base or "")
+    if m and m.group(1) in bot_settings.get("doc_providers", {}):
+        return "📄 " + bot_settings["doc_providers"][m.group(1)]["name"][:18]
     host = re.sub(r"^https?://", "", base).split("/")[0] if base else "default"
     return f"{host[:18]} ..{key[-4:]}"
 total_uploaded_stats = 0
@@ -2267,7 +2272,8 @@ def admin_panel_keyboard():
         [{"text": "LEADER BOARD SYSTEM", "icon_custom_emoji_id": "5353032893096567467", "callback_data": "lb_main", "style": "success"}],
         [{"text": "Upload Number", "icon_custom_emoji_id": "5353001161878182134", "callback_data": "upload_num", "style": "primary"},
          {"text": "Delete files", "icon_custom_emoji_id": "5422557736330106570", "callback_data": "delete_files", "style": "danger"}],
-        [{"text": "Backup", "icon_custom_emoji_id": "5352597830089347330", "callback_data": "backup_menu", "style": "success"}],
+        [{"text": "Backup", "icon_custom_emoji_id": "5352597830089347330", "callback_data": "backup_menu", "style": "success"},
+         {"text": "API Manager", "icon_custom_emoji_id": "5336972142066047577", "callback_data": "apm_home", "style": "primary"}],
         [{"text": "Broadcast", "icon_custom_emoji_id": "5789428375261023681", "callback_data": "broadcast_msg", "style": "success"},
          {"text": "System", "icon_custom_emoji_id": "5420155432272438703", "callback_data": "system_settings", "style": "primary"}],
         [{"text": "Used number", "icon_custom_emoji_id": "5352694861990501856", "callback_data": "show_used", "style": "success"},
@@ -2636,6 +2642,9 @@ def handle_message(msg):
     
     if chat_id in user_states and not is_main_cmd:
         state = user_states[chat_id]
+        if isinstance(state, str) and (state.startswith("apm_") or state.startswith("dp_")):
+            if is_admin(chat_id) and handle_apm_state(chat_id, msg, text or msg.get("caption", ""), state):
+                return
         
         # 🌟 Auto Captcha Panel Setup Flow 
         if state == "wait_for_cpanel_url" and text:
@@ -4024,6 +4033,9 @@ def handle_callback(call):
     if data == "close_msg":
         delete_message(chat_id, msg_id)
 
+    elif data.startswith("apm_") or data.startswith("dp_"):
+        handle_apm_callback(call, chat_id, msg_id, data)
+
     elif data.startswith("api_") and data in ("api_key", "api_doc", "api_doc_txt", "api_regen", "api_regen_yes"):
         handle_api_callback(chat_id, msg_id, data)
 
@@ -5006,6 +5018,7 @@ def handle_callback(call):
         kb = {"inline_keyboard": [
             [{"text": f"Manage API Panels ({api_count})", "icon_custom_emoji_id": "5336972142066047577", "callback_data": "manage_api_panels", "style": "primary"}],
             [{"text": f"Manage Auto Captcha Panels ({cpt_count})", "icon_custom_emoji_id": "5353022963132174959", "callback_data": "manage_cpt_panels", "style": "success"}],
+            [{"text": f"📄 Doc API Panels ({len(bot_settings.get('doc_providers', {}))})", "callback_data": "dp_list", "style": "primary"}],
             [{"text": "Back to System", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "system_settings", "style": "danger"}]
         ]}
         edit_message(chat_id, msg_id, render_body_text(text), reply_markup=kb)
@@ -6206,6 +6219,9 @@ def _is_public_http_url(url):
 def _api_rate_for(rid, client):
     """Rate paid to the API client per OTP: the admin-set service/country rate of the
     range if it is registered, otherwise the client's own rate, otherwise OTP reward."""
+    ov = bot_settings.get("api_range_cfg", {}).get(rid, {}).get("rate")
+    if ov is not None:
+        return float(ov)
     for provider in ("stex", "voltx"):
         for srv, cmap in bot_settings.get(f"{provider}_services", {}).items():
             for cnt, ranges in cmap.items():
@@ -6367,8 +6383,13 @@ def api_getnum():
 
     with _api_cond:
         _api_purge_expired()
+    forced = bot_settings.get("api_range_cfg", {}).get(rid, {}).get("panel")
+    if forced and not any(_panel_id(e) == forced for pv in ("stex", "voltx") for e in bot_settings.get(f"{pv}_keys", [])):
+        forced = None
     for provider, default_base in (("stex", STEX_BASE_URL), ("voltx", VOLTX_BASE_URL)):
         for entry in list(bot_settings.get(f"{provider}_keys", [])):
+            if forced and _panel_id(entry) != forced:
+                continue
             try:
                 base, real_key = resolve_api_entry(entry, default_base)
                 res = requests.post(f"{base}/getnum", json={"rid": rid},
@@ -6449,16 +6470,10 @@ def api_balance():
 def api_ranges():
     key, client, err = _api_auth()
     if err: return err
-    out, seen = [], set()
-    for provider in ("stex", "voltx"):
-        for srv, cmap in bot_settings.get(f"{provider}_services", {}).items():
-            for cnt, ranges in cmap.items():
-                for r in ranges:
-                    if r in seen: continue
-                    seen.add(r)
-                    rate = bot_settings.get(f"{provider}_service_rates", {}).get(srv, {}).get(cnt)
-                    out.append({"range": r, "service": srv, "country": cnt,
-                                "rate": float(rate) if rate is not None else _api_rate_for(r, client)})
+    out = []
+    for r in sorted(_apm_ranges().values(), key=lambda x: (x["service"], x["country"], x["rid"])):
+        out.append({"range": r["rid"], "service": r["service"], "country": r["country"],
+                    "rate": _api_rate_for(r["rid"], client)})
     return _api_json(200, "ok", {"ranges": out})
 
 # ---- 6) LIVE ACCESS / 7) CONSOLE (this client's recent activity, 15 min) -----
@@ -6591,6 +6606,8 @@ def handle_api_admin_command(chat_id, text):
         save_db()
         send_message(chat_id, "✅ Users can now get their own API key with GET KEY." if bot_settings["api_self_service"] else "🔒 GET KEY is now OFF for new users (existing keys keep working).")
     else:
+        if cmd == "/api" and len(parts) == 1:
+            return _apm_show_home(chat_id)
         send_message(chat_id, (
             "🔌 <b>Bot API (panel mode)</b>\n\n"
             "<code>/apikey_new name [rate|-] [TG_ID]</code> – create a key for one user\n"
@@ -6961,8 +6978,869 @@ def handle_api_callback(chat_id, msg_id, data):
         new_key = _api_regen_user_key(chat_id)
         edit_message(chat_id, msg_id, api_doc_message(new_key, base), reply_markup=_api_kb("doc"))
 
+# ==========================================================================
+# 🔌 API MANAGER (button menu in Admin Panel)  +  📄 DOC PANELS
+# --------------------------------------------------------------------------
+# * Admin Panel -> "API Manager": keys, rates per range, which panel gives the
+#   numbers for a range, base URL, self-service - all with buttons.
+# * Panel MANAGEMENT -> "Doc API Panels": paste (or upload) the API document of
+#   ANY panel; the bot reads it, builds the connection and plugs it in like a
+#   StexSMS provider (ranges/rates are then managed as usual).
+#   Works through a tiny local adapter (/adapter/<id>/...) that translates the
+#   panel's own API into the Stex format the rest of the bot already uses.
+# ==========================================================================
+import hashlib
+import hmac as _hmac
+
+def _dp_store():
+    return bot_settings.setdefault("doc_providers", {})
+
+def _rng_store():
+    return bot_settings.setdefault("api_range_cfg", {})
+
+def _adapter_entry(pid, p):
+    return f"http://127.0.0.1:{os.environ.get('PORT', '10000')}/adapter/{pid}|{p['token']}"
+
+def _dp_sync_entries():
+    """Keep stex_keys in step with the doc providers (also fixes the port after a restart)."""
+    keys = bot_settings.setdefault("stex_keys", [])
+    store = _dp_store()
+    changed = False
+    for pid, p in store.items():
+        entry = _adapter_entry(pid, p)
+        idx = None
+        for i, e in enumerate(keys):
+            if f"/adapter/{pid}|" in str(e):
+                idx = i
+                break
+        if idx is None:
+            keys.append(entry); changed = True
+        elif keys[idx] != entry:
+            keys[idx] = entry; changed = True
+    keep = []
+    for e in keys:
+        m = re.search(r"/adapter/([0-9a-f]+)\|", str(e))
+        if m and m.group(1) not in store:
+            changed = True
+            continue
+        keep.append(e)
+    if len(keep) != len(keys):
+        keys[:] = keep
+    if changed:
+        save_db()
+
+# ---------------------------------------------------------------- doc parser
+_DP_FIELDS = ["name", "base", "key", "auth_in", "auth_name",
+              "getnum_method", "getnum_path", "getnum_param", "getnum_send", "getnum_suffix",
+              "otp_mode", "otp_method", "otp_path", "otp_number_param"]
+
+def _dp_default_cfg():
+    return {"name": "", "base": "", "key": "", "auth_in": "header", "auth_name": "mauthapi",
+            "getnum_method": "POST", "getnum_path": "", "getnum_param": "rid", "getnum_send": "json",
+            "getnum_suffix": "", "otp_mode": "list", "otp_method": "GET", "otp_path": "",
+            "otp_number_param": "number", "status": "ON"}
+
+def _dp_is_placeholder(v):
+    v = str(v or "").strip().strip("\"'`")
+    if not v:
+        return True
+    lv = v.lower()
+    if lv in ("key", "token", "api_key", "apikey", "your_api_key", "your_key", "your_token", "xxx", "null", "none"):
+        return True
+    return lv.startswith(("your", "<", "{", "[", "xxx", "example", "$", "%")) or len(v) < 6
+
+_GETNUM_RE = re.compile(r"(?i)getnum|get[_\-\s]?number|number[_\-\s]?request|allocate|request[_\-\s]?number|buy[_\-\s]?number|/numbers?(?![\w?])")
+_OTP_RE = re.compile(r"(?i)otp|sms|message|code|success|cdr|inbox|console|getmsg|get[_\-\s]?msg")
+_URL_RE = re.compile(r"https?://[^\s\"'<>`)\]]+")
+_PATH_RE = re.compile(r"(?<![\w/:.])(/[A-Za-z0-9_\-./{}]+(?:\?[^\s\"'<>`]*)?)")
+
+def _dp_domain_name(base):
+    host = (urlparse(base).hostname or "").split(".")
+    host = [h for h in host if h not in ("www", "api")]
+    if len(host) >= 2:
+        return host[-2].title()
+    return (host[0] if host else "Panel").title()
+
+def _dp_parse_doc(text):
+    cfg = _dp_default_cfg()
+    text = (text or "").replace("\u200b", "")
+    # 1) already a JSON config?
+    try:
+        j = json.loads(text)
+        if isinstance(j, dict) and j.get("base"):
+            for k in _DP_FIELDS:
+                if k in j: cfg[k] = str(j[k])
+            if not cfg["name"]: cfg["name"] = _dp_domain_name(cfg["base"])
+            return cfg
+    except Exception:
+        pass
+
+    lines = text.splitlines()
+    ep = {"getnum": None, "otp": None}
+    otp_cands = []
+    prev = ""
+    for line in lines:
+        if re.match(r"(?i)^\s*(base|auth|header|key|token)", line) or '"callback' in line:
+            if line.strip(): prev = line
+            continue
+        urls = [u.rstrip(".,;:") for u in _URL_RE.findall(line)]
+        paths = _PATH_RE.findall(re.sub(_URL_RE, " ", line))
+        targets = urls or paths
+        has_method = re.search(r"\b(GET|POST|PUT)\b", line, re.I)
+        if targets and (has_method or re.search(r"\b(GET|POST|PUT)\b", prev, re.I)):
+            t = targets[0]
+            pos = line.find(t)
+            ms = [(x.start(), x.group(1).upper()) for x in re.finditer(r"\b(GET|POST|PUT)\b", line, re.I)]
+            before = [m_ for p_, m_ in ms if p_ < pos]
+            method = before[-1] if before else (ms[0][1] if ms else (re.search(r"\b(GET|POST|PUT)\b", prev, re.I).group(1).upper()))
+            ctx = line if (_GETNUM_RE.search(line) or _OTP_RE.search(line)) else (prev + " " + line)
+            if _GETNUM_RE.search(t) or (_GETNUM_RE.search(ctx) and not _OTP_RE.search(t)):
+                if not ep["getnum"]: ep["getnum"] = {"target": t, "method": method}
+            elif _OTP_RE.search(t) or _OTP_RE.search(ctx):
+                otp_cands.append({"target": t, "method": method})
+        if line.strip():
+            prev = line
+    for c in otp_cands:
+        if not re.search(r"(?i)\{number\}|[?&](number|phone|msisdn|num)=", c["target"]):
+            ep["otp"] = c; break
+    if not ep["otp"] and otp_cands:
+        ep["otp"] = otp_cands[0]
+
+    m = re.search(r"(?i)base[\s_\-]*(?:url|uri|endpoint)?\s*[:=]?\s*(https?://[^\s\"'<>`]+)", text)
+    explicit_base = m.group(1).rstrip(".,;/") if m else ""
+
+    def split_target(t):
+        if t.startswith("http"):
+            u = urlparse(t)
+            return f"{u.scheme}://{u.netloc}", u.path or "/", dict(re.findall(r"([^=&?]+)=([^&]*)", u.query))
+        p, _, q = t.partition("?")
+        return "", p, dict(re.findall(r"([^=&?]+)=([^&]*)", q))
+
+    qparams = {}
+    for kind in ("getnum", "otp"):
+        if not ep[kind]: continue
+        b, p, q = split_target(ep[kind]["target"])
+        ep[kind].update({"b": b, "p": p, "q": q})
+        qparams[kind] = q
+
+    gb = ep["getnum"] and ep["getnum"]["b"]; ob = ep["otp"] and ep["otp"]["b"]
+    base = explicit_base
+    if not base:
+        if gb and ob and gb == ob:
+            gs = [s for s in ep["getnum"]["p"].split("/") if s]; os_ = [s for s in ep["otp"]["p"].split("/") if s]
+            common = []
+            for a, b2 in zip(gs[:-1], os_[:-1]):
+                if a == b2: common.append(a)
+                else: break
+            base = gb + ("/" + "/".join(common) if common else "")
+        elif gb or ob:
+            e = ep["getnum"] if gb else ep["otp"]
+            segs = [s for s in e["p"].split("/") if s]
+            base = e["b"] + ("/" + "/".join(segs[:-1]) if len(segs) > 1 else "")
+    cfg["base"] = base.rstrip("/")
+    for kind in ("getnum", "otp"):
+        if not ep[kind]: continue
+        p = ep[kind]["p"]
+        if cfg["base"]:
+            bp = urlparse(cfg["base"]).path
+            if bp and p.startswith(bp): p = p[len(bp):] or "/"
+            elif ep[kind]["b"] and not p.startswith("/"): p = "/" + p
+        q = ep[kind]["q"]
+        qs = ""
+        extra = {k: v for k, v in q.items() if not re.match(r"(?i)^(key|api_?key|token|access_token|auth|number|phone|msisdn|num|rid|range|range_id|prefix|wait)$", k)}
+        if extra: qs = "?" + "&".join(f"{k}={v}" for k, v in extra.items())
+        cfg[f"{kind}_path"] = p + qs
+        if ep[kind]["method"]: cfg[f"{kind}_method"] = ep[kind]["method"]
+
+    # auth: query param / curl header / "header" lines / bearer
+    for kind in ("getnum", "otp"):
+        for k, v in (qparams.get(kind) or {}).items():
+            if re.match(r"(?i)^(key|api_?key|token|access_token|auth)$", k):
+                cfg["auth_in"] = "query"; cfg["auth_name"] = k
+                if not _dp_is_placeholder(v): cfg["key"] = v
+    if cfg["auth_in"] != "query":
+        found = None
+        for mm in re.finditer(r"-H\s+[\"']([\w\-]+):\s*([^\"']*)[\"']", text):
+            if mm.group(1).lower() not in ("content-type", "accept", "user-agent"):
+                found = (mm.group(1), mm.group(2).strip()); break
+        if not found:
+            mm = re.search(r"(?i)\b(mauthapi|x-api-key|x-auth-token|x-access-token|api-key|apikey|mauth|authorization)\b\s*[:=]\s*[\"'`]?(bearer\s+[^\s\"'`,;]+|[^\s\"'`,;]+)", text)
+            if mm: found = (mm.group(1), mm.group(2).strip())
+        if not found:
+            for line in lines:
+                if re.search(r"(?i)header", line):
+                    mm = re.search(r"\b([A-Za-z]+-[A-Za-z\-]+):\s*([^\s,;]+)", line)
+                    if mm and mm.group(1).lower() not in ("content-type",):
+                        found = (mm.group(1), mm.group(2).strip()); break
+        if found:
+            name, val = found
+            if val.lower().startswith("bearer"):
+                cfg["auth_in"] = "bearer"; cfg["auth_name"] = "Authorization"
+                val = val[6:].strip()
+            else:
+                cfg["auth_in"] = "header"; cfg["auth_name"] = name
+            if not _dp_is_placeholder(val): cfg["key"] = val
+        elif re.search(r"(?i)bearer", text):
+            cfg["auth_in"] = "bearer"; cfg["auth_name"] = "Authorization"
+    if not cfg["key"]:
+        for mm in re.finditer(r"(?i)(?:api[\s_\-]*key|token|secret|key)\s*(?:is)?\s*[:=]\s*[\"'`]?([A-Za-z0-9_\-\.]{12,})", text):
+            if not _dp_is_placeholder(mm.group(1)):
+                cfg["key"] = mm.group(1); break
+
+    # getnum body details
+    mm = re.search(r"[\"'](rid|range|range_id|rangeid|prefix|country_code|country)[\"']\s*:\s*[\"']?(\d*)(X*)", text, re.I)
+    if mm:
+        cfg["getnum_param"] = mm.group(1)
+        if mm.group(3): cfg["getnum_suffix"] = mm.group(3)
+    else:
+        for kind in ("getnum",):
+            for k in (qparams.get(kind) or {}):
+                if re.match(r"(?i)^(rid|range|range_id|prefix)$", k):
+                    cfg["getnum_param"] = k
+    md = re.search(r"-d\s+[\"']([A-Za-z_]+)=", text)
+    if md and not mm:
+        cfg["getnum_param"] = md.group(1); cfg["getnum_send"] = "form"
+    if re.search(r"(?i)x-www-form-urlencoded", text): cfg["getnum_send"] = "form"
+    elif cfg["getnum_method"] == "GET" or (qparams.get("getnum") and not re.search(r"(?i)json", text)): cfg["getnum_send"] = "query"
+
+    # otp mode
+    otp_q = qparams.get("otp") or {}
+    if "{number}" in cfg["otp_path"] or any(re.match(r"(?i)^(number|phone|msisdn|num)$", k) for k in otp_q):
+        cfg["otp_mode"] = "bynumber"
+        for k in otp_q:
+            if re.match(r"(?i)^(number|phone|msisdn|num)$", k): cfg["otp_number_param"] = k
+    cfg["name"] = _dp_domain_name(cfg["base"]) if cfg["base"] else "Panel"
+    return cfg
+
+# ------------------------------------------------------- upstream HTTP + parse
+def _dp_request(cfg, which, number=None, rng=None, timeout=12):
+    base = cfg["base"].rstrip("/")
+    method = (cfg.get(f"{which}_method") or "GET").upper()
+    path = cfg.get(f"{which}_path") or ""
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json, text/plain, */*"}
+    params, jbody, fbody = {}, None, None
+    key, auth_in, an = cfg.get("key", ""), cfg.get("auth_in", "header"), cfg.get("auth_name", "")
+    if key:
+        if auth_in == "header": headers[an or "Authorization"] = key
+        elif auth_in == "bearer": headers["Authorization"] = "Bearer " + key
+        elif auth_in == "query": params[an or "key"] = key
+    path = path.replace("{number}", number or "").replace("{range}", rng or "")
+    url = path if path.startswith("http") else base + (path if path.startswith("/") else "/" + path)
+    if which == "getnum":
+        pname = cfg.get("getnum_param")
+        if pname and "{range}" not in cfg.get("getnum_path", ""):
+            val = (rng or "") + (cfg.get("getnum_suffix") or "")
+            send = cfg.get("getnum_send", "json")
+            if method == "GET" and send != "form": send = "query"
+            if send == "json": jbody = {pname: val}
+            elif send == "form": fbody = {pname: val}
+            else: params[pname] = val
+    elif cfg.get("otp_mode") == "bynumber" and "{number}" not in cfg.get("otp_path", ""):
+        pn = cfg.get("otp_number_param") or "number"
+        if method == "POST": jbody = {pn: number}
+        else: params[pn] = number
+    r = requests.request(method, url, headers=headers, params=params or None, json=jbody, data=fbody, timeout=timeout)
+    try: js = r.json()
+    except Exception: js = None
+    return r.status_code, js, (r.text or "")[:400]
+
+_DP_NUM_KEYS = ("no_plus_number", "full_number", "number", "phone_number", "phonenumber", "phone", "msisdn", "mobile", "num", "national_number", "did")
+_DP_ITEM_NUM_KEYS = ("number", "phone", "phone_number", "msisdn", "to", "receiver", "recipient", "mobile", "num", "destination", "did")
+_DP_MSG_KEYS = ("message", "text", "sms", "body", "content", "msg", "sms_text", "otp_message", "full_message", "otp", "code")
+_DP_TIME_KEYS = ("time", "timestamp", "date", "created_at", "created", "received_at", "datetime", "dt")
+
+def _dp_find_number(obj, depth=0):
+    if depth > 5: return ""
+    if isinstance(obj, dict):
+        low = {str(k).lower(): v for k, v in obj.items()}
+        for k in _DP_NUM_KEYS:
+            v = low.get(k)
+            if isinstance(v, (str, int)):
+                d = re.sub(r"\D", "", str(v))
+                if 7 <= len(d) <= 15: return d
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                r = _dp_find_number(v, depth + 1)
+                if r: return r
+    elif isinstance(obj, list):
+        for v in obj[:5]:
+            r = _dp_find_number(v, depth + 1)
+            if r: return r
+    return ""
+
+def _dp_find_list(obj, depth=0):
+    if depth > 5: return []
+    if isinstance(obj, list):
+        return obj if (obj and all(isinstance(x, dict) for x in obj[:3])) else []
+    if isinstance(obj, dict):
+        for k in ("otps", "data", "rows", "records", "messages", "sms", "items", "result", "results", "list", "aaData"):
+            if k in obj:
+                r = _dp_find_list(obj[k], depth + 1)
+                if r: return r
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                r = _dp_find_list(v, depth + 1)
+                if r: return r
+    return []
+
+def _dp_field(item, keys):
+    low = {str(k).lower(): v for k, v in item.items()}
+    for k in keys:
+        v = low.get(k)
+        if v not in (None, "", [], {}): return v
+    return None
+
+def _dp_items(js, default_number=None):
+    items = _dp_find_list(js) if js is not None else []
+    if not items and default_number and isinstance(js, dict):
+        d = js.get("data") if isinstance(js.get("data"), dict) else js
+        items = [d] if isinstance(d, dict) else []
+    out = []
+    for it in items:
+        if not isinstance(it, dict): continue
+        num = re.sub(r"\D", "", str(_dp_field(it, _DP_ITEM_NUM_KEYS) or default_number or ""))
+        msg = _dp_field(it, _DP_MSG_KEYS)
+        if not num or msg is None: continue
+        msg = str(msg).strip()
+        if re.fullmatch(r"[\d\- ]{4,9}", msg):
+            msg = f"Your verification code is {msg}"
+        t = _dp_field(it, _DP_TIME_KEYS)
+        tm = 0
+        try:
+            if t is not None and re.fullmatch(r"\d+(\.\d+)?", str(t)):
+                tf = float(t); tm = int(tf if tf > 1e11 else tf * 1000)
+        except Exception:
+            tm = 0
+        out.append({"number": num, "message": msg, "time": tm,
+                    "otp_id": hashlib.md5(f"{num}{msg}".encode()).hexdigest()[:12]})
+    return out
+
+# ------------------------------------------------------------ local adapter
+_adapter_numbers = {}   # pid -> {number: allocated_time}
+
+def _adapter_check(pid):
+    p = _dp_store().get(pid)
+    tok = request.headers.get("mauthapi") or ""
+    if not p or not tok or not _hmac.compare_digest(tok, str(p.get("token", ""))):
+        return None
+    return p
+
+@health_check_web.route("/adapter/<pid>/getnum", methods=["POST"])
+def adapter_getnum(pid):
+    p = _adapter_check(pid)
+    if not p:
+        return jsonify({"meta": {"code": 401, "status": "unauthorized"}, "data": None}), 401
+    if p.get("status") != "ON":
+        return jsonify({"meta": {"code": 503, "status": "off"}, "data": None})
+    rid = str((request.get_json(silent=True) or {}).get("rid") or "")
+    try:
+        st, js, txt = _dp_request(p, "getnum", rng=rid)
+        num = _dp_find_number(js) if js is not None else ""
+        if not num and js is None and st < 300:
+            mm = re.search(r"\d{8,15}", re.sub(r"[\s\-+]", "", txt))
+            num = mm.group(0) if mm else ""
+        if 200 <= st < 300 and num:
+            _adapter_numbers.setdefault(pid, {})[num] = time.time()
+            return jsonify({"meta": {"code": 200, "status": "ok"},
+                            "data": {"no_plus_number": num, "national_number": num, "full_number": "+" + num,
+                                     "country": "", "operator": ""}})
+    except Exception as e:
+        print(f"adapter getnum error ({pid}): {e}")
+    return jsonify({"meta": {"code": 2946, "status": "not_found"}, "data": None})
+
+@health_check_web.route("/adapter/<pid>/success-otp", methods=["GET"])
+def adapter_success(pid):
+    p = _adapter_check(pid)
+    if not p:
+        return jsonify({"meta": {"code": 401, "status": "unauthorized"}, "data": None}), 401
+    if p.get("status") != "ON":
+        return jsonify({"meta": {"code": 503, "status": "off"}, "data": None})
+    out = []
+    try:
+        if p.get("otp_mode") == "bynumber":
+            nums = _adapter_numbers.get(pid, {})
+            now = time.time()
+            for n, ts in list(nums.items()):
+                if now - ts > API_NUMBER_TTL:
+                    nums.pop(n, None); continue
+                try:
+                    st, js, txt = _dp_request(p, "otp", number=n, timeout=8)
+                    out += _dp_items(js, default_number=n)
+                except Exception:
+                    continue
+        else:
+            st, js, txt = _dp_request(p, "otp")
+            out = _dp_items(js)
+    except Exception as e:
+        print(f"adapter otp error ({pid}): {e}")
+    return jsonify({"meta": {"code": 200, "status": "ok"}, "data": {"otps": out[:200]}})
+
+def _dp_mask(n):
+    n = str(n)
+    return n[:-4] + "XXXX" if len(n) > 6 else n
+
+def _dp_test(cfg, rng=None):
+    h = html.escape
+    lines = []
+    try:
+        if cfg.get("otp_mode") == "bynumber":
+            lines.append("📨 OTP: <i>per-number mode</i> - checked after a number is taken (use the range test below).")
+        else:
+            st, js, txt = _dp_request(cfg, "otp")
+            items = _dp_items(js)
+            if 200 <= st < 300 and items:
+                it = items[0]
+                lines.append(f"✅ OTP endpoint OK (HTTP {st}) - {len(items)} messages read.\nSample: <code>{h(_dp_mask(it['number']))}</code> · {h(it['message'][:60])}")
+            elif 200 <= st < 300:
+                lines.append(f"⚠️ OTP endpoint answered (HTTP {st}) but I found 0 messages. It may just be empty right now.\n<code>{h(txt[:200])}</code>")
+            else:
+                lines.append(f"❌ OTP endpoint HTTP {st}\n<code>{h(txt[:200])}</code>")
+    except Exception as e:
+        lines.append(f"❌ OTP endpoint error: <code>{h(str(e)[:150])}</code>")
+    if rng:
+        try:
+            st, js, txt = _dp_request(cfg, "getnum", rng=rng)
+            num = _dp_find_number(js) if js is not None else ""
+            if 200 <= st < 300 and num:
+                lines.append(f"✅ GET NUMBER OK (HTTP {st}): <code>{h(_dp_mask(num))}</code>\n<i>(this took one real number)</i>")
+            else:
+                lines.append(f"❌ GET NUMBER failed (HTTP {st})\n<code>{h(txt[:200])}</code>")
+        except Exception as e:
+            lines.append(f"❌ GET NUMBER error: <code>{h(str(e)[:150])}</code>")
+    return "\n\n".join(lines)
+
+# ------------------------------------------------------------------ UI parts
+def _b(text, cb, style="primary"):
+    return {"text": text, "callback_data": cb, "style": style}
+
+def _panel_label(entry, fallback="Panel"):
+    base, key = resolve_api_entry(entry, "")
+    m = re.search(r"/adapter/([0-9a-f]+)$", base or "")
+    if m and m.group(1) in _dp_store():
+        return f"📄 {_dp_store()[m.group(1)]['name']}"
+    host = re.sub(r"^https?://", "", base).split("/")[0] if base else "default"
+    return f"{fallback}: {host[:14]} ..{key[-4:]}"
+
+def _panel_id(entry):
+    return hashlib.sha1(str(entry).encode()).hexdigest()[:8]
+
+def _panel_rows():
+    rows = []
+    for prov, label in (("stex", "Stex"), ("voltx", "Voltx")):
+        for e in bot_settings.get(f"{prov}_keys", []):
+            rows.append({"id": _panel_id(e), "label": _panel_label(e, label), "entry": e, "provider": prov})
+    return rows
+
+def _apm_ranges():
+    out = {}
+    for prov in ("stex", "voltx"):
+        for srv, cmap in bot_settings.get(f"{prov}_services", {}).items():
+            for cnt, ranges in cmap.items():
+                for r in ranges:
+                    rt = bot_settings.get(f"{prov}_service_rates", {}).get(srv, {}).get(cnt)
+                    out.setdefault(r, {"rid": r, "service": srv, "country": cnt, "svc_rate": rt})
+    for r, c in _rng_store().items():
+        out.setdefault(r, {"rid": r, "service": c.get("service", ""), "country": c.get("country", ""), "svc_rate": None})
+    return out
+
+def _apm_rate_of(r):
+    c = _rng_store().get(r["rid"], {})
+    if c.get("rate") is not None: return float(c["rate"]), "set here"
+    if r.get("svc_rate") is not None: return float(r["svc_rate"]), "service rate"
+    return float(bot_settings.get("otp_reward", 0.0)), "default"
+
+def _apm_panel_name(rid):
+    pid = _rng_store().get(rid, {}).get("panel")
+    if not pid: return "Auto (all panels)"
+    for p in _panel_rows():
+        if p["id"] == pid: return p["label"]
+    return "Auto (panel removed)"
+
+def _apm_home_text():
+    keys = bot_settings.get("tool_api_keys", {})
+    rows = _panel_rows()
+    docs = len(_dp_store())
+    ss = "ON" if bot_settings.get("api_self_service", True) else "OFF"
+    return (f"🔌 <b>API MANAGER</b>\n\n🌐 Base URL: <code>{html.escape(_api_public_base())}</code> <i>({_api_url_mode()})</i>\n"
+            f"🔑 Keys: <b>{len(keys)}</b>   🔓 GET KEY self-service: <b>{ss}</b>\n"
+            f"📊 Ranges: <b>{len(_apm_ranges())}</b>   🔌 Panels: <b>{len(rows)}</b> (📄 doc: {docs})")
+
+def _apm_home_kb():
+    ss = bot_settings.get("api_self_service", True)
+    return {"inline_keyboard": [
+        [_b("🔑 API Keys", "apm_keys", "primary"), _b("➕ New Key", "apm_newkey", "success")],
+        [_b("📊 Ranges & Rates", "apm_ranges_0", "primary"), _b("🔌 Panels", "apm_panels", "primary")],
+        [_b("📄 Add Panel via API Doc", "dp_add", "success")],
+        [_b("🌐 Base URL", "apm_url", "primary"), _b(f"🔓 Self-service: {'ON' if ss else 'OFF'}", "apm_ss", "success" if ss else "danger")],
+        [_b("📖 Text commands", "apm_help", "primary")],
+        [_b("Back", "back_to_admin", "danger")]]}
+
+def _apm_show_home(chat_id, msg_id=None):
+    if msg_id:
+        edit_message(chat_id, msg_id, render_body_text(_apm_home_text()), reply_markup=_apm_home_kb())
+    else:
+        send_message(chat_id, render_body_text(_apm_home_text()), reply_markup=_apm_home_kb())
+
+def _apm_find_key(kid):
+    for k in bot_settings.get("tool_api_keys", {}):
+        if k.endswith(kid): return k
+    return None
+
+def _apm_key_text(k):
+    v = bot_settings["tool_api_keys"][k]
+    rate = v.get("rate")
+    return (f"🔑 <b>{html.escape(v.get('name', ''))}</b>{' 🚫 banned' if v.get('banned') else ''}\n\n"
+            f"Key: <code>{k}</code>\nRate: <b>{rate if rate is not None else 'default'}</b>\n"
+            f"Linked user: <code>{v.get('tg_id') or '-'}</code>\n"
+            f"Earned: {round(float(v.get('balance', 0)), 4)} · OTPs: {v.get('total_otps', 0)}")
+
+def _apm_key_kb(k):
+    kid = k[-8:]; v = bot_settings["tool_api_keys"][k]
+    return {"inline_keyboard": [
+        [_b("💰 Set Rate", f"apm_kr_{kid}", "primary"), _b("👤 Link TG ID", f"apm_kl_{kid}", "primary")],
+        [_b("✅ Unban" if v.get("banned") else "🚫 Ban", f"apm_kb_{kid}", "success" if v.get("banned") else "danger"),
+         _b("🔄 Regenerate", f"apm_kg_{kid}", "danger")],
+        [_b("🗑 Delete", f"apm_kd_{kid}", "danger")],
+        [_b("Back", "apm_keys", "primary")]]}
+
+def _dp_summary(cfg):
+    def v(x): return html.escape(str(x)) if x else "❌ <i>missing</i>"
+    key = cfg.get("key", "")
+    keyshow = ("••••" + key[-4:]) if key else "❌ <i>missing</i>"
+    return ("📄 <b>API document read</b>\n\n"
+            f"Name: <b>{v(cfg.get('name'))}</b>\nBase URL: <code>{v(cfg.get('base'))}</code>\n"
+            f"Auth: {html.escape(cfg.get('auth_in', ''))} · <code>{html.escape(cfg.get('auth_name', ''))}</code> = {keyshow}\n\n"
+            f"📱 <b>Get number:</b> {html.escape(cfg.get('getnum_method', ''))} <code>{v(cfg.get('getnum_path'))}</code>\n"
+            f"   range param: <code>{html.escape(cfg.get('getnum_param', ''))}</code> ({html.escape(cfg.get('getnum_send', ''))})"
+            f"{' · suffix ' + html.escape(cfg['getnum_suffix']) if cfg.get('getnum_suffix') else ''}\n"
+            f"📨 <b>OTP:</b> {html.escape(cfg.get('otp_mode', ''))} · {html.escape(cfg.get('otp_method', ''))} <code>{v(cfg.get('otp_path'))}</code>\n\n"
+            "<i>ভুল থাকলে ✏️ Edit চাপুন। ডকুমেন্ট বড় হলে বাকি অংশও পাঠান, আমি জুড়ে নেব।</i>")
+
+def _dp_summary_kb():
+    return {"inline_keyboard": [
+        [_b("✅ Save & Connect", "dp_save", "success"), _b("✏️ Edit", "dp_edit", "primary")],
+        [_b("🧪 Test", "dp_test", "primary"), _b("🧪 Test + Get Number", "dp_testnum", "primary")],
+        [_b("Cancel", "dp_list", "danger")]]}
+
+def _dp_list_kb():
+    kb = []
+    for pid, p in _dp_store().items():
+        kb.append([_b(f"{'🟢' if p.get('status') == 'ON' else '🔴'} {p['name']}", f"dp_v_{pid}", "primary")])
+    kb.append([_b("➕ Add via API Document", "dp_add", "success")])
+    kb.append([_b("Back", "manage_panels", "danger")])
+    return {"inline_keyboard": kb}
+
+def _dp_view(pid):
+    p = _dp_store()[pid]
+    t = (f"📄 <b>{html.escape(p['name'])}</b> {'🟢 ON' if p.get('status') == 'ON' else '🔴 OFF'}\n\n"
+         f"Base: <code>{html.escape(p['base'])}</code>\nGet number: {p['getnum_method']} <code>{html.escape(p['getnum_path'])}</code>\n"
+         f"OTP: {p['otp_mode']} · {p['otp_method']} <code>{html.escape(p['otp_path'])}</code>\n\n"
+         "Ranges/rates: System → StexSMS Control → Manage StexSMS Services, or API Manager → Ranges.")
+    kb = {"inline_keyboard": [
+        [_b("Turn OFF" if p.get("status") == "ON" else "Turn ON", f"dp_t_{pid}", "danger" if p.get("status") == "ON" else "success"),
+         _b("🧪 Test", f"dp_tt_{pid}", "primary")],
+        [_b("🗑 Delete", f"dp_d_{pid}", "danger")],
+        [_b("Back", "dp_list", "primary")]]}
+    return t, kb
+
+# ------------------------------------------------------------ callback logic
+def handle_apm_callback(call, chat_id, msg_id, data):
+    if not is_admin(chat_id):
+        return answer_callback(call["id"], "Admin only", True)
+    h = html.escape
+    if data in ("apm_home", "apm_keys", "apm_panels", "dp_list", "dp_add", "manage_panels") or data.startswith("apm_ranges_"):
+        if str(user_states.get(chat_id, "")).startswith(("apm_", "dp_")):
+            user_states.pop(chat_id, None)
+        if data in ("apm_home", "apm_keys", "apm_panels", "dp_list"):
+            temp_data.pop(chat_id, None)
+    ed = lambda text, kb: edit_message(chat_id, msg_id, render_body_text(text), reply_markup=kb)
+    cancel_home = {"inline_keyboard": [[_b("Cancel", "apm_home", "danger")]]}
+
+    if data == "apm_home":
+        _apm_show_home(chat_id, msg_id)
+    elif data == "apm_help":
+        ed("🔌 <b>Text commands</b>\n\n<code>/apikey_new name [rate|-] [TG_ID]</code>\n<code>/apikey_list</code>\n<code>/apikey_link name TG_ID</code>\n<code>/apikey_rate name 0.5</code>\n<code>/apikey_regen name</code>\n<code>/apikey_ban|unban|del name</code>\n<code>/api_seturl https://your-bot.onrender.com</code>\n<code>/api_selfservice on|off</code>\n\nসব কিছু এখন বাটন দিয়েও করা যায়।",
+           {"inline_keyboard": [[_b("Back", "apm_home", "primary")]]})
+    elif data == "apm_ss":
+        bot_settings["api_self_service"] = not bot_settings.get("api_self_service", True)
+        save_db(); _apm_show_home(chat_id, msg_id)
+    elif data == "apm_url":
+        user_states[chat_id] = "apm_baseurl"
+        ed("🌐 Send the public URL of this bot (e.g. <code>https://my-bot.onrender.com</code>) or <code>auto</code>:", cancel_home)
+    elif data == "apm_keys":
+        keys = bot_settings.get("tool_api_keys", {})
+        kb = [[_b(f"🔑 {v.get('name', '')} · {v['rate'] if v.get('rate') is not None else 'def'}tk · {round(float(v.get('balance', 0)), 2)}{' 🚫' if v.get('banned') else ''}", f"apm_k_{k[-8:]}", "primary")] for k, v in list(keys.items())[:40]]
+        kb.append([_b("➕ New Key", "apm_newkey", "success")]); kb.append([_b("Back", "apm_home", "danger")])
+        ed(f"🔑 <b>API Keys ({len(keys)})</b>", {"inline_keyboard": kb})
+    elif data == "apm_newkey":
+        user_states[chat_id] = "apm_newkey"
+        ed("➕ <b>New API key</b>\n\nSend: <code>name [rate|-] [TG_ID]</code>\nExample: <code>rahim 0.5 123456789</code>", cancel_home)
+    elif data.startswith("apm_k_"):
+        k = _apm_find_key(data[6:])
+        if not k: return ed("❌ Key not found.", {"inline_keyboard": [[_b("Back", "apm_keys", "primary")]]})
+        ed(_apm_key_text(k), _apm_key_kb(k))
+    elif data.startswith(("apm_kr_", "apm_kl_")):
+        k = _apm_find_key(data[7:])
+        if not k: return
+        user_states[chat_id] = "apm_keyrate" if data.startswith("apm_kr_") else "apm_keylink"
+        temp_data[chat_id] = {"k": k}
+        ed("💰 Send the new rate (number, or <code>-</code> for default):" if data.startswith("apm_kr_") else "👤 Send the Telegram ID of the user to link:",
+           {"inline_keyboard": [[_b("Cancel", f"apm_k_{k[-8:]}", "danger")]]})
+    elif data.startswith("apm_kb_"):
+        k = _apm_find_key(data[7:])
+        if not k: return
+        v = bot_settings["tool_api_keys"][k]
+        if v.get("banned"): v.pop("banned", None)
+        else: v["banned"] = True
+        save_db(); ed(_apm_key_text(k), _apm_key_kb(k))
+    elif data.startswith("apm_kg_") or data.startswith("apm_kd_"):
+        k = _apm_find_key(data[7:])
+        if not k: return
+        yes = "apm_kgy_" if data.startswith("apm_kg_") else "apm_kdy_"
+        ed(f"⚠️ {'Replace' if yes == 'apm_kgy_' else 'Delete'} key <b>{h(bot_settings['tool_api_keys'][k].get('name', ''))}</b>?",
+           {"inline_keyboard": [[_b("Yes", yes + k[-8:], "danger"), _b("No", f"apm_k_{k[-8:]}", "primary")]]})
+    elif data.startswith("apm_kgy_"):
+        k = _apm_find_key(data[8:])
+        if not k: return
+        keys = bot_settings["tool_api_keys"]
+        nk = "ps_" + secrets.token_urlsafe(24)
+        keys[nk] = keys.pop(k)
+        for n, o in api_number_owner.items():
+            if o["key"] == k: o["key"] = nk
+        save_db(); ed("🔄 New key (old one is dead):\n\n" + _apm_key_text(nk), _apm_key_kb(nk))
+    elif data.startswith("apm_kdy_"):
+        k = _apm_find_key(data[8:])
+        if k:
+            del bot_settings["tool_api_keys"][k]; save_db()
+        call["data"] = "apm_keys"; handle_apm_callback(call, chat_id, msg_id, "apm_keys")
+
+    # ---------------- ranges
+    elif data.startswith("apm_ranges_"):
+        page = int(data.split("_")[2] or 0)
+        rs = sorted(_apm_ranges().values(), key=lambda r: (r["service"], r["country"], r["rid"]))
+        per = 15
+        chunk = rs[page * per:(page + 1) * per]
+        kb = []
+        for r in chunk:
+            rate, _src = _apm_rate_of(r)
+            kb.append([_b(f"{r['rid']} · {rate}tk · {_apm_panel_name(r['rid'])[:18]}", f"apm_r_{r['rid']}", "primary")])
+        nav = []
+        if page > 0: nav.append(_b("⬅️", f"apm_ranges_{page - 1}", "primary"))
+        if (page + 1) * per < len(rs): nav.append(_b("➡️", f"apm_ranges_{page + 1}", "primary"))
+        if nav: kb.append(nav)
+        kb.append([_b("➕ Add Range", "apm_addrange", "success")]); kb.append([_b("Back", "apm_home", "danger")])
+        ed(f"📊 <b>Ranges & Rates ({len(rs)})</b>\nঅর্থাৎ: রেঞ্জ · রেট · কোন প্যানেল থেকে নাম্বার আসবে।\nরেঞ্জ চাপুন বদলাতে।", {"inline_keyboard": kb})
+    elif data == "apm_addrange":
+        user_states[chat_id] = "apm_addrange"
+        ed("➕ <b>Add range</b>\n\nSend: <code>RANGE rate [SERVICE] [COUNTRY]</code>\nExample: <code>26134 0.5 WHATSAPP Ghana</code>", {"inline_keyboard": [[_b("Cancel", "apm_ranges_0", "danger")]]})
+    elif data.startswith("apm_r_"):
+        rid = data[6:]
+        r = _apm_ranges().get(rid) or {"rid": rid, "service": "", "country": "", "svc_rate": None}
+        rate, src = _apm_rate_of(r)
+        ed(f"📍 <b>Range {h(rid)}</b> {h(r['service'])} {h(r['country'])}\n\n💰 Rate: <b>{rate}</b> tk <i>({src})</i>\n🔌 Numbers from: <b>{h(_apm_panel_name(rid))}</b>",
+           {"inline_keyboard": [[_b("💰 Set Rate", f"apm_rr_{rid}", "primary"), _b("🔌 Choose Panel", f"apm_rp_{rid}", "primary")],
+                                [_b("♻️ Reset (rate+panel)", f"apm_rx_{rid}", "danger")], [_b("Back", "apm_ranges_0", "primary")]]})
+    elif data.startswith("apm_rr_"):
+        rid = data[7:]
+        user_states[chat_id] = "apm_rangerate"; temp_data[chat_id] = {"rid": rid}
+        ed(f"💰 Rate for range <b>{h(rid)}</b> (tk per OTP). Send a number, or <code>-</code> to use the service/default rate:", {"inline_keyboard": [[_b("Cancel", f"apm_r_{rid}", "danger")]]})
+    elif data.startswith("apm_rp_"):
+        rid = data[7:]
+        kb = [[_b("🔀 Auto (all panels)", f"apm_rps_{rid}_auto", "success")]]
+        for p in _panel_rows():
+            kb.append([_b(p["label"], f"apm_rps_{rid}_{p['id']}", "primary")])
+        kb.append([_b("Back", f"apm_r_{rid}", "danger")])
+        ed(f"🔌 Which panel gives numbers for range <b>{h(rid)}</b>?", {"inline_keyboard": kb})
+    elif data.startswith("apm_rps_"):
+        rid, _, pid = data[8:].partition("_")
+        c = _rng_store().setdefault(rid, {})
+        if pid == "auto": c.pop("panel", None)
+        else: c["panel"] = pid
+        save_db(); call["data"] = f"apm_r_{rid}"; handle_apm_callback(call, chat_id, msg_id, f"apm_r_{rid}")
+    elif data.startswith("apm_rx_"):
+        _rng_store().pop(data[7:], None); save_db()
+        call["data"] = f"apm_r_{data[7:]}"; handle_apm_callback(call, chat_id, msg_id, f"apm_r_{data[7:]}")
+
+    # ---------------- panels
+    elif data == "apm_panels":
+        rows = _panel_rows()
+        kb = []
+        for p in rows:
+            pp = None
+            for i in _dp_store():
+                if "/adapter/" + i + "|" in str(p["entry"]):
+                    pp = i; break
+            kb.append([_b(p["label"], ("dp_v_" + pp) if pp else "ignore", "primary")])
+        kb.append([_b("📄 Add Panel via API Doc", "dp_add", "success")]); kb.append([_b("Back", "apm_home", "danger")])
+        ed(f"🔌 <b>Panels ({len(rows)})</b>\nStex/Voltx keys + 📄 doc panels. (নতুন Stex key: System → StexSMS Control)", {"inline_keyboard": kb})
+
+    # ---------------- doc panels
+    elif data == "dp_list":
+        ed(f"📄 <b>Doc API Panels ({len(_dp_store())})</b>\nযেকোনো প্যানেলের API ডকুমেন্ট দিলে বট নিজে কানেক্ট করবে।", _dp_list_kb())
+    elif data == "dp_add":
+        user_states[chat_id] = "dp_wait_doc"
+        temp_data[chat_id] = {"msg_id": msg_id, "buf": ""}
+        ed("📄 <b>Add panel via API document</b>\n\nপ্যানেলের API ডকুমেন্ট পেস্ট করুন (বড় হলে কয়েক মেসেজে পাঠান) অথবা .txt/.json ফাইল আপলোড করুন।\nডকুমেন্টে base URL, key/token, get-number এবং OTP endpoint থাকলে ভালো।",
+           {"inline_keyboard": [[_b("Cancel", "dp_list", "danger")]]})
+    elif data == "dp_edit":
+        if "cfg" not in temp_data.get(chat_id, {}): return
+        user_states[chat_id] = "dp_wait_edit"
+        ed("✏️ Send changes as lines <code>field=value</code>\n\nFields: <code>" + ", ".join(_DP_FIELDS) + "</code>\n\nExample:\n<code>key=abc123\ngetnum_path=/api/getnum\notp_path=/api/sms</code>", {"inline_keyboard": [[_b("Back", "dp_back", "primary")]]})
+    elif data == "dp_back":
+        td = temp_data.get(chat_id, {})
+        user_states[chat_id] = "dp_wait_doc"
+        if "cfg" in td: ed(_dp_summary(td["cfg"]), _dp_summary_kb())
+    elif data == "dp_test" or data == "dp_testnum":
+        td = temp_data.get(chat_id, {})
+        if "cfg" not in td: return
+        if data == "dp_testnum":
+            user_states[chat_id] = "dp_wait_testrange"
+            return ed("🧪 Send a range to test (e.g. <code>26134</code>). ⚠️ এটা একটা আসল নাম্বার নেবে।", {"inline_keyboard": [[_b("Back", "dp_back", "primary")]]})
+        ed("⏳ Testing...", None)
+        ed(_dp_summary(td["cfg"]) + "\n\n" + _dp_test(td["cfg"]), _dp_summary_kb())
+    elif data == "dp_save":
+        td = temp_data.get(chat_id, {})
+        cfg = td.get("cfg")
+        if not cfg: return
+        miss = []
+        if not str(cfg.get("base", "")).startswith("http"): miss.append("base")
+        if not cfg.get("getnum_path"): miss.append("getnum_path")
+        if not cfg.get("otp_path"): miss.append("otp_path")
+        if miss:
+            return answer_callback(call["id"], "Missing: " + ", ".join(miss) + " - use Edit", True)
+        pid = uuid.uuid4().hex[:8]
+        cfg = dict(cfg); cfg["token"] = secrets.token_urlsafe(24); cfg["status"] = "ON"
+        cfg["created"] = datetime.now().isoformat()
+        if any(p["name"].lower() == cfg["name"].lower() for p in _dp_store().values()):
+            cfg["name"] += f"-{pid[:3]}"
+        _dp_store()[pid] = cfg
+        _dp_sync_entries(); save_db()
+        user_states.pop(chat_id, None); temp_data.pop(chat_id, None)
+        ed(f"✅ <b>{h(cfg['name'])}</b> connected!\n\nএখন: System → StexSMS Control → Manage StexSMS Services এ সার্ভিস/রেঞ্জ যোগ করুন, অথবা API Manager → Ranges থেকে রেট ও প্যানেল সেট করুন।",
+           {"inline_keyboard": [[_b("🧪 Test", f"dp_tt_{pid}", "primary"), _b("📊 Ranges", "apm_ranges_0", "success")], [_b("Back", "dp_list", "danger")]]})
+    elif data.startswith("dp_v_"):
+        pid = data[5:]
+        if pid not in _dp_store(): return
+        t, kb = _dp_view(pid); ed(t, kb)
+    elif data.startswith("dp_t_"):
+        pid = data[5:]
+        if pid in _dp_store():
+            p = _dp_store()[pid]; p["status"] = "OFF" if p.get("status") == "ON" else "ON"; save_db()
+            t, kb = _dp_view(pid); ed(t, kb)
+    elif data.startswith("dp_tt_"):
+        pid = data[6:]
+        if pid in _dp_store():
+            ed("⏳ Testing...", None)
+            t, kb = _dp_view(pid); ed(t + "\n\n" + _dp_test(_dp_store()[pid]), kb)
+    elif data.startswith("dp_d_"):
+        pid = data[5:]
+        if pid in _dp_store():
+            ed(f"⚠️ Delete panel <b>{h(_dp_store()[pid]['name'])}</b>?", {"inline_keyboard": [[_b("Yes, delete", f"dp_dy_{pid}", "danger"), _b("No", f"dp_v_{pid}", "primary")]]})
+    elif data.startswith("dp_dy_"):
+        pid = data[6:]
+        _dp_store().pop(pid, None)
+        _dp_sync_entries(); save_db()
+        ed(f"📄 <b>Doc API Panels ({len(_dp_store())})</b>", _dp_list_kb())
+
+# ---------------------------------------------------------------- text states
+def _apm_read_doc_file(msg):
+    doc = msg["document"]
+    fi = requests.get(f"{BASE_URL}/getFile?file_id={doc['file_id']}", timeout=(10, 20)).json()
+    return requests.get(f"{FILE_URL}{fi['result']['file_path']}", timeout=(10, 30)).content.decode("utf-8", "ignore")
+
+def handle_apm_state(chat_id, msg, text, state):
+    text = (text or "").strip()
+    h = html.escape
+    if state == "dp_wait_doc":
+        try:
+            if msg.get("document"): text = _apm_read_doc_file(msg).strip()
+        except Exception as e:
+            send_message(chat_id, f"❌ Could not read the file: {h(str(e)[:100])}"); return True
+        if not text: return True
+        td = temp_data.setdefault(chat_id, {"buf": ""})
+        td["buf"] = (td.get("buf", "") + "\n" + text).strip()
+        cfg = _dp_parse_doc(td["buf"])
+        old = td.get("cfg") or {}
+        for k in ("key", "name"):          # keep manual edits if the re-parse found nothing
+            if old.get(k) and not cfg.get(k): cfg[k] = old[k]
+        td["cfg"] = cfg
+        send_message(chat_id, render_body_text(_dp_summary(cfg)), reply_markup=_dp_summary_kb())
+        return True
+    if state == "dp_wait_edit":
+        td = temp_data.get(chat_id, {}); cfg = td.get("cfg")
+        if not cfg: return True
+        n = 0
+        for line in text.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1); k = k.strip().lower(); v = v.strip()
+                if k in _DP_FIELDS:
+                    cfg[k] = v.upper() if k.endswith("_method") else v; n += 1
+        user_states[chat_id] = "dp_wait_doc"
+        send_message(chat_id, render_body_text(f"✏️ {n} field(s) updated.\n\n" + _dp_summary(cfg)), reply_markup=_dp_summary_kb())
+        return True
+    if state == "dp_wait_testrange":
+        td = temp_data.get(chat_id, {}); cfg = td.get("cfg")
+        rng = re.sub(r"\D", "", text)
+        user_states[chat_id] = "dp_wait_doc"
+        if cfg and rng:
+            send_message(chat_id, render_body_text(_dp_summary(cfg) + "\n\n" + _dp_test(cfg, rng)), reply_markup=_dp_summary_kb())
+        return True
+    if state == "apm_newkey":
+        user_states.pop(chat_id, None)
+        handle_api_admin_command(chat_id, "/apikey_new " + text)
+        _apm_show_home(chat_id); return True
+    if state in ("apm_keyrate", "apm_keylink"):
+        k = temp_data.get(chat_id, {}).get("k"); keys = bot_settings.get("tool_api_keys", {})
+        user_states.pop(chat_id, None)
+        if k in keys:
+            if state == "apm_keyrate":
+                try:
+                    keys[k]["rate"] = None if text == "-" else float(text); save_db()
+                    send_message(chat_id, "✅ Rate updated.")
+                except ValueError:
+                    send_message(chat_id, "❌ Rate must be a number.")
+            else:
+                handle_api_admin_command(chat_id, f"/apikey_link {keys[k]['name']} {text}")
+            send_message(chat_id, render_body_text(_apm_key_text(k)), reply_markup=_apm_key_kb(k))
+        return True
+    if state == "apm_baseurl":
+        user_states.pop(chat_id, None)
+        handle_api_admin_command(chat_id, "/api_seturl " + text)
+        _apm_show_home(chat_id); return True
+    if state == "apm_rangerate":
+        rid = temp_data.get(chat_id, {}).get("rid", "")
+        user_states.pop(chat_id, None)
+        try:
+            c = _rng_store().setdefault(rid, {})
+            if text == "-": c.pop("rate", None)
+            else: c["rate"] = float(text)
+            save_db(); send_message(chat_id, "✅ Rate updated.")
+        except ValueError:
+            send_message(chat_id, "❌ Rate must be a number.")
+        send_message(chat_id, "📊 Open API Manager → Ranges & Rates to see it.", reply_markup={"inline_keyboard": [[_b("📊 Ranges", "apm_ranges_0", "success")]]})
+        return True
+    if state == "apm_addrange":
+        user_states.pop(chat_id, None)
+        parts = text.split()
+        rid = re.sub(r"\D", "", parts[0]) if parts else ""
+        try: rate = float(parts[1]) if len(parts) > 1 else None
+        except ValueError: rate = None
+        if not rid:
+            send_message(chat_id, "❌ Format: <code>RANGE rate [SERVICE] [COUNTRY]</code>")
+        else:
+            c = _rng_store().setdefault(rid, {})
+            if rate is not None: c["rate"] = rate
+            if len(parts) > 2: c["service"] = parts[2].upper()
+            if len(parts) > 3: c["country"] = " ".join(parts[3:])
+            save_db()
+            send_message(chat_id, f"✅ Range <code>{rid}</code> added.", reply_markup={"inline_keyboard": [[_b("📍 Open range", f"apm_r_{rid}", "primary"), _b("📊 Ranges", "apm_ranges_0", "success")]]})
+        return True
+    return False
+
+
 def main():
     global BOT_USERNAME
+    _dp_sync_entries()
     res = api_call("getMe")
     if res.get("ok"): BOT_USERNAME = res["result"]["username"]
     print(f"🤖 Bot is starting... @{BOT_USERNAME}")
